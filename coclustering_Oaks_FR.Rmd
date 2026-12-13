@@ -1,0 +1,895 @@
+---
+title: "Classification croisée du microbiote des feuilles de chêne"
+subtitle: "Reproduction et analyse critique de l’étude d’Aubert, Schbath et Robin (2021)"
+author: "M2 Mathématiques et Intelligence Artificielle · Université Paris-Saclay"
+date: "Apprentissage non supervisé avancé · 2026–2027"
+lang: fr
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 2
+    number_sections: true
+    fig_caption: true
+    code_folding: show
+    theme: readable
+---
+
+# Objectif et protocole
+
+La composition microbienne des feuilles de chêne permet-elle de distinguer des groupes de feuilles dont les symptômes d’oïdium diffèrent en intensité ? Nous étudions cette question à partir des 116 feuilles du jeu `oaks`. Les comptages microbiens servent à construire les groupes. Nous utilisons ensuite la surface foliaire atteinte et l’identité de l’arbre pour interpréter la partition obtenue.
+
+Nous reprenons la section 3.3 et la figure 5 de [l’article d’Aubert, Schbath et Robin (2021)](https://doi.org/10.1111/2041-210X.13582). Nous ajustons d’abord le modèle avec les nombres de groupes publiés, puis nous vérifions si une recherche sur grille conduit au même choix. Enfin, nous étudions la sensibilité des résultats à la mise à jour des lignes et au calcul de la pénalité.
+
+**Repères de lecture.** Les résultats de référence cités dans le texte proviennent des calculs antérieurs avec `cobiclust` 0.1.2. Les sorties R, les tableaux de calcul et les graphiques sont produits à l’exécution du document. La numérotation des groupes peut varier d’une implémentation à l’autre.
+
+## Environnement de calcul
+
+Le jeu de données est fourni par `PLNmodels`. Pour une première utilisation, exécuter le bloc d’installation dans la console R. Cette commande est exclue de la compilation automatique. Le document se compile avec la commande *Knit* de RStudio ou avec `rmarkdown::render("coclustering_Oaks_FR.Rmd")`. La première exploration de la grille peut prendre plusieurs dizaines de minutes.
+
+```{r install, eval=FALSE}
+install.packages(c("PLNmodels", "ggplot2", "cobiclust", "cluster",
+                   "scales", "rmarkdown", "knitr"))
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = TRUE, fig.align = "center",
+                      error = FALSE)
+library(ggplot2)
+library(cobiclust)
+set.seed(2026)
+```
+
+```{r versions}
+packages <- c("PLNmodels", "cobiclust", "cluster", "ggplot2")
+vapply(packages, function(p) as.character(packageVersion(p)), character(1))
+```
+
+# Données et profondeurs de séquençage
+
+## Construction de la matrice de comptages
+
+Les feuilles proviennent de trois chênes présentant des niveaux de résistance différents à l’oïdium. Deux marqueurs ont été séquencés séparément sur chaque feuille, le 16S pour les bactéries et l’ITS1 pour les champignons.
+
+```{r oak-load}
+data(oaks, package = "PLNmodels")
+str(oaks, max.level = 1)
+```
+
+Dans `Abundance`, chaque ligne correspond à une feuille. Après transposition, $Y_{ij}$ désigne le nombre de lectures attribuées à l’unité taxonomique opérationnelle (OTU) $i$ sur la feuille $j$.
+
+```{r oak-Y}
+# Une ligne par OTU et une colonne par feuille.
+Y_oak <- t(oaks$Abundance)
+dim(Y_oak)
+Y_oak[1:6, 1:6]
+```
+
+Le préfixe `b_` identifie les bactéries. Les champignons comprennent les OTU préfixées par `f_` ainsi que l’agent pathogène *Erysiphe alphitoides*, identifié séparément.
+
+```{r oak-kingdom}
+kingdom <- ifelse(startsWith(rownames(Y_oak), "b_"), "Bactéries", "Champignons")
+table(kingdom)
+which(rownames(Y_oak) == "E_alphitoides")
+```
+
+Le champ `tree` identifie l’arbre par son niveau de résistance. La variable `pmInfection` indique le pourcentage de la face supérieure de la feuille présentant des symptômes. L’échantillon comprend 39 feuilles de l’arbre sensible, 38 de l’arbre de résistance intermédiaire et 39 de l’arbre résistant.
+
+```{r oak-cov}
+arbre_fr <- factor(oaks$tree, levels = c("susceptible", "intermediate", "resistant"),
+                   labels = c("Sensible", "Intermédiaire", "Résistant"))
+stopifnot(!anyNA(arbre_fr))
+table(arbre_fr)
+summary(oaks$pmInfection)
+```
+
+## Deux facteurs de profondeur par feuille
+
+Un comptage nul signifie qu’aucune lecture n’a été attribuée à cette OTU sur cette feuille. Il ne suffit pas à établir l’absence du micro-organisme.
+
+```{r oak-zeros}
+mean(Y_oak == 0)
+```
+
+Les champs `readsTOTbac` et `readsTOTfun` renseignent sur la profondeur totale des deux séquençages. Nous comparons ces effectifs à la somme des lectures des OTU retenues.
+
+```{r oak-depth}
+summary(oaks$readsTOTbac)
+summary(oaks$readsTOTfun)
+```
+
+```{r oak-colsum}
+summary(colSums(Y_oak[kingdom == "Bactéries", ]))
+```
+
+Le logarithme facilite la comparaison des profondeurs. Cette transformation est réservée au graphique.
+
+```{r oak-plot, fig.width = 5, fig.height = 4.5}
+df_oak <- data.frame(depth   = c(oaks$readsTOTfun, oaks$readsTOTbac),
+                     kingdom = rep(c("Champignons", "Bactéries"), each = nrow(oaks)))
+ggplot(df_oak, aes(x = kingdom, y = log(depth))) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = 0.15, size = 1, alpha = 0.5) +
+  labs(x = NULL, y = "Logarithme de la profondeur de séquençage") +
+  theme_bw()
+```
+
+Pour chaque type de micro-organisme $c$, nous calculons le nombre de lectures $d_j^{(c)}$ parmi les OTU retenues sur la feuille $j$. Comme dans le [tutoriel des auteurs](https://julieaubert.github.io/cobiclust/cobiclust-example1.html), nous normalisons les deux séries de profondeurs séparément.
+
+$$
+\nu_j^{(c)}=\frac{d_j^{(c)}}{m^{-1}\sum_{\ell=1}^{m}d_\ell^{(c)}},
+\qquad m=116.
+$$
+
+La matrice `nu_oak` attribue à chaque case le facteur $\nu_{ij}=\nu_j^{(c(i))}$ correspondant au type de l’OTU. Une valeur de 2 indique une profondeur deux fois supérieure à la moyenne du type considéré.
+
+```{r oak-offset}
+# Calculer les profondeurs séparément pour les deux marqueurs.
+otu <- rownames(Y_oak)
+leaves <- colnames(Y_oak)
+expected <- ifelse(startsWith(otu, "b_"), "Bactéries", "Champignons")
+stopifnot(length(kingdom) == nrow(Y_oak),
+          !is.null(otu), !is.null(leaves),
+          !anyNA(kingdom), all(kingdom == expected))
+
+is_bac <- kingdom == "Bactéries"
+is_fun <- kingdom == "Champignons"
+stopifnot(any(is_bac), any(is_fun))
+
+bac_total <- colSums(Y_oak[is_bac, , drop = FALSE])
+fun_total <- colSums(Y_oak[is_fun, , drop = FALSE])
+stopifnot(all(is.finite(bac_total) & bac_total > 0),
+          all(is.finite(fun_total) & fun_total > 0))
+
+bac_rel <- bac_total / mean(bac_total)
+fun_rel <- fun_total / mean(fun_total)
+
+nu_oak <- matrix(NA_real_, nrow(Y_oak), ncol(Y_oak),
+                 dimnames = dimnames(Y_oak))
+nu_oak[is_bac, ] <- rep(bac_rel, each = sum(is_bac))
+nu_oak[is_fun, ] <- rep(fun_rel, each = sum(is_fun))
+
+stopifnot(identical(dim(nu_oak), dim(Y_oak)),
+          identical(dimnames(nu_oak), dimnames(Y_oak)),
+          isTRUE(all.equal(mean(bac_rel), 1)),
+          isTRUE(all.equal(mean(fun_rel), 1)))
+
+head(data.frame(Feuille = leaves, Bacteries = bac_rel, Champignons = fun_rel))
+c(Moyenne_bacteries = mean(bac_rel), Moyenne_champignons = mean(fun_rel))
+```
+
+## Lecture de la matrice
+
+La carte présente les valeurs $\log(1+Y_{ij})$. Le second graphique indique les comptages bruts dans les quinze premières lignes et colonnes. Par exemple, la case $(8,6)$ contient 20 lectures attribuées à `b_OTU_123` sur la feuille `A1.07`.
+
+```{r oak-heatmap, fig.width = 7, fig.height = 6}
+image(t(log1p(Y_oak))[, nrow(Y_oak):1],
+      col = hcl.colors(50, "viridis"), axes = FALSE,
+      xlab = "Feuilles (1 à 116)", ylab = "OTU (1 à 114)")
+```
+
+```{r oak-heatmap-detail}
+# Agrandir les quinze premières lignes et colonnes sans modifier les comptages.
+n <- 15L
+k <- seq_len(n)
+counts <- t(Y_oak[rev(k), k, drop = FALSE])
+z <- log1p(counts)
+zmax <- max(1, max(z))
+image(k, k, z, col = hcl.colors(50, "viridis"), zlim = c(0, zmax),
+      axes = FALSE, xlab = "Indice de la feuille", ylab = "Indice de l’OTU")
+axis(1, at = k, labels = k, cex.axis = 0.8)
+axis(2, at = k, labels = rev(k), las = 1, cex.axis = 0.8)
+box()
+if (n <= 15) {
+  g <- expand.grid(x = k, y = k)
+  text(g$x, g$y, labels = as.vector(counts), cex = 0.7,
+    col = ifelse(as.vector(z) > 0.6 * zmax, "black", "white"))
+}
+```
+
+## Comparaison avec les données publiées
+
+Nous vérifions les dimensions, l’alignement des feuilles avec les métadonnées et la positivité des profondeurs. Les 114 OTU se répartissent en 66 OTU bactériennes et 48 OTU fongiques.
+
+```{r oak-data-check}
+stopifnot(identical(dim(Y_oak), c(114L, 116L)),
+          identical(colnames(Y_oak), rownames(oaks)),
+          sum(is_bac) == 66L, sum(is_fun) == 48L,
+          sum(otu == "E_alphitoides") == 1L,
+          all(is.finite(Y_oak)), all(Y_oak >= 0),
+          all(is.finite(nu_oak)), all(nu_oak > 0))
+knitr::kable(data.frame(
+  metric = c("Feuilles", "OTU bactériennes", "OTU fongiques", "Valeurs nulles (%)"),
+  paper = c(116, 66, 48, 34),
+  observed = c(ncol(Y_oak), sum(is_bac), sum(is_fun), 100 * mean(Y_oak == 0))
+), digits = 2, row.names = FALSE, col.names = c("Indicateur", "Article", "Données"),
+   format.args = list(decimal.mark = ","))
+```
+
+# Modèle de Poisson–Gamma et surdispersion
+
+## Modèle à blocs latents
+
+Nous notons $Z_i$ le groupe de l’OTU $i$ et $W_j$ celui de la feuille $j$. Les probabilités d’appartenance a priori sont respectivement $\pi_k$ et $\rho_g$. Sous le modèle de la section 2.2, conditionnellement à $Z_i=k$ et $W_j=g$,
+
+$$
+U_{ij}\sim\mathrm{Gamma}(a_{kg},a_{kg}),\qquad
+Y_{ij}\mid U_{ij}\sim\mathrm{Poisson}
+\left(\mu_i\nu_{ij}\alpha_{kg}U_{ij}\right).
+$$
+
+La loi Gamma est paramétrée par sa forme et son taux. Le paramètre $\mu_i$ représente le niveau d’abondance de l’OTU, $\nu_{ij}$ la profondeur relative et $\alpha_{kg}$ l’interaction entre les deux groupes. La moyenne des $KG$ coefficients $\alpha_{kg}$ est fixée à 1.
+
+## Pourquoi introduire un effet multiplicatif ?
+
+Posons $\gamma=\mu_i\nu_{ij}\alpha_{kg}$ et $a=a_{kg}$. Comme $\mathbb E(U)=1$ et $\mathrm{Var}(U)=1/a$, la loi de la variance totale donne
+
+$$
+\mathbb E(Y)=\gamma,\qquad
+\mathrm{Var}(Y)=\mathbb E[\mathrm{Var}(Y\mid U)]
++\mathrm{Var}[\mathbb E(Y\mid U)]
+=\gamma+\frac{\gamma^2}{a}.
+$$
+
+La loi marginale est binomiale négative. À moyenne fixée, la dispersion augmente lorsque $a$ diminue. Avec $\gamma=10$ et $a=2$, la variance théorique vaut 60, contre 10 pour une loi de Poisson de même moyenne.
+
+```{r pg-simulation}
+# Paramétrisation de la loi Gamma par sa forme et son taux.
+set.seed(1)
+n_sim <- 10000
+gam <- 10
+a <- 2
+
+y_pois <- rpois(n_sim, lambda = gam)
+
+u <- rgamma(n_sim, shape = a, rate = a)
+y_pg <- rpois(n_sim, lambda = gam * u)
+
+mean(u)
+var(u)
+
+c(moyenne = mean(y_pois), variance = var(y_pois))
+c(moyenne = mean(y_pg),   variance = var(y_pg))
+gam + gam^2 / a
+
+var(rnbinom(n_sim, size = a, mu = gam))
+```
+
+```{r pg-hist, fig.width = 8, fig.height = 3.5}
+br <- seq(-0.5, max(y_pg, y_pois) + 0.5, by = 1)
+par(mfrow = c(1, 2))
+hist(y_pois, breaks = br, main = "Poisson (gamma = 10)", xlab = "Nombre de lectures", ylab = "Effectif")
+hist(y_pg,   breaks = br, main = "Poisson-Gamma (a = 2)", xlab = "Nombre de lectures", ylab = "Effectif")
+par(mfrow = c(1, 1))
+```
+
+Nous comparons également les fréquences de zéros simulées sous les deux modèles.
+
+```{r pg-zeros}
+mean(y_pois == 0)
+mean(y_pg == 0)
+```
+
+## Diagnostic sur les feuilles de chêne
+
+Pour disposer d’une référence, nous ajustons un modèle de Poisson sans structure de blocs, avec $\alpha_{11}=1$. La maximisation de la log-vraisemblance de chaque ligne donne
+
+$$
+\widehat\mu_i=\frac{\sum_jY_{ij}}{\sum_j\nu_{ij}},
+\qquad \widehat E_{ij}=\widehat\mu_i\nu_{ij}.
+$$
+
+```{r poisson-mu}
+# Estimation du modèle de référence sans structure de blocs.
+mu_hat <- rowSums(Y_oak) / rowSums(nu_oak)
+
+E_pois <- mu_hat * nu_oak
+dim(E_pois)
+```
+
+Pour `b_OTU_123`, nous comparons les observations aux espérances après correction de la profondeur. Sur la feuille `A1.02`, le modèle prévoit environ 32 lectures alors que l’on en observe 6.
+
+```{r poisson-row8}
+mu_hat[8]
+
+round(rbind(Y  = Y_oak[8, 1:8],
+            nu = nu_oak[8, 1:8],
+            E  = E_pois[8, 1:8]), 2)
+```
+
+### Dispersion de Pearson
+
+Nous calculons, pour chaque OTU,
+
+$$
+\phi_i=\frac{1}{m-1}\sum_{j=1}^{m}
+\frac{(Y_{ij}-\widehat E_{ij})^2}{\widehat E_{ij}}.
+$$
+
+Le dénominateur tient compte du paramètre estimé par ligne. Sous le modèle de référence, une valeur proche de 1 est attendue. Un modèle linéaire généralisé avec un terme de décalage $\log\nu_{ij}$ permet de vérifier le calcul sur la huitième ligne.
+
+```{r phi}
+pearson2 <- (Y_oak - E_pois)^2 / E_pois
+phi <- rowSums(pearson2) / (ncol(Y_oak) - 1)
+summary(phi)
+sum(phi > 1)
+phi[8]
+```
+
+```{r phi-glm}
+# Contrôle indépendant de la huitième ligne par un GLM de Poisson.
+fit8 <- glm(Y_oak[8, ] ~ 1, offset = log(nu_oak[8, ]), family = poisson)
+exp(coef(fit8))
+sum(residuals(fit8, type = "pearson")^2) / fit8$df.residual
+```
+
+```{r phi-plot, fig.width = 6, fig.height = 4.5}
+df_phi <- data.frame(mu = mu_hat, phi = phi, kingdom = kingdom)
+ggplot(df_phi, aes(x = mu, y = phi, colour = kingdom)) +
+  geom_point() +
+  geom_hline(yintercept = 1, linetype = "dashed") +
+  scale_x_log10() +
+  scale_y_log10() +
+  labs(x = "Abondance estimée (échelle log)",
+       y = "Dispersion de Pearson (échelle log)", colour = "Règne") +
+  theme_bw()
+```
+
+```{r phi-kingdom}
+tapply(phi, kingdom, median)
+phi["E_alphitoides"]
+rank(-phi)["E_alphitoides"]
+```
+
+Dans les calculs de référence, les 114 OTU présentent une dispersion de Pearson supérieure à 1. Cette dispersion peut aussi refléter une hétérogénéité entre feuilles que le modèle sans blocs ne prend pas en compte.
+
+### Fréquence des zéros et ordre de grandeur de la dispersion
+
+La proportion de zéros observée avoisine 34 %. La moyenne des probabilités $\exp(-\widehat E_{ij})$ du modèle de Poisson est proche de 7 %.
+
+```{r zeros-pois}
+mean(Y_oak == 0)
+mean(exp(-E_pois))
+```
+
+L’approximation $\phi_i\simeq 1+\overline{\widehat E}_i/a$ fournit un ordre de grandeur de $a$ pour chaque ligne lorsque $\phi_i>1$. Cette estimation exploratoire précède la classification croisée. Les paramètres $a_{kg}$ du modèle ajusté ont une interprétation conditionnelle aux groupes.
+
+```{r a-moment}
+a_hat <- rowMeans(E_pois) / (phi - 1)
+summary(a_hat)
+```
+
+# Estimation par EM variationnel
+
+## Approximation de la loi a posteriori
+
+Chaque comptage dépend d’un groupe de lignes et d’un groupe de colonnes. Pour $K=5$ et $G=3$, la sommation directe sur les partitions étiquetées ferait intervenir $5^{114}3^{116}$ configurations. Le calcul suivant en donne le logarithme décimal.
+
+```{r n-combinations}
+nrow(Y_oak) * log10(5) + ncol(Y_oak) * log10(3)
+```
+
+En notant $H=(Z,W,U)$, nous considérons la factorisation de champ moyen $q(H)=q_1(Z)q_2(W)q_3(U)$. Les probabilités variationnelles sont $s_{ik}=q(Z_i=k)$ et $t_{jg}=q(W_j=g)$. L’identité
+
+$$
+\log p_\theta(Y)=\mathcal J(q,\theta)
++\mathrm{KL}\!\left(q(H)\,\|\,p_\theta(H\mid Y)\right)
+$$
+
+fait apparaître la borne inférieure variationnelle $\mathcal J$. L’étape VE optimise $q$ à paramètres fixés. L’étape M optimise les paramètres à $q$ fixé.
+
+## Étape VE
+
+Pour un paramètre $a$ commun à tous les blocs, la conjugaison Poisson–Gamma donne
+
+$$
+q(U_{ij})=\mathrm{Gamma}\left(a+Y_{ij},\ a+\mu_i\nu_{ij}\bar\alpha_{ij}\right),
+\qquad \bar\alpha_{ij}=\sum_{k,g}s_{ik}t_{jg}\alpha_{kg}.
+$$
+
+En posant $D_{ijkg}=Y_{ij}\log\alpha_{kg}-\mu_i\nu_{ij}\alpha_{kg}\mathbb E_q(U_{ij})$, les mises à jour des lignes et des colonnes s’écrivent, à normalisation près,
+
+$$
+s_{ik}\propto \pi_k\exp\left(\sum_{j,g}t_{jg}D_{ijkg}\right),\qquad
+t_{jg}\propto \rho_g\exp\left(\sum_{i,k}s_{ik}D_{ijkg}\right).
+$$
+
+Dans le modèle à dispersion propre à chaque bloc, $a$ est remplacé dans les deux paramètres de $q(U_{ij})$ par $\bar a_{ij}=\sum_{k,g}s_{ik}t_{jg}a_{kg}$. Pour la mise à jour des appartenances, la contribution de la loi Gamma dépend alors de $(k,g)$. Il faut ajouter à $D_{ijkg}$ le terme
+
+$$
+a_{kg}\log a_{kg}-\log\Gamma(a_{kg})
++(a_{kg}-1)\mathbb E_q(\log U_{ij})-a_{kg}\mathbb E_q(U_{ij}).
+$$
+
+## Étape M
+
+Selon la section 2.3.2, les proportions sont les moyennes des probabilités d’appartenance. Avec $e_{ij}=\mathbb E_q(U_{ij})$, les mises à jour des interactions et des abondances s’écrivent
+
+$$
+\beta_{kg}=\frac{\sum_{i,j}s_{ik}t_{jg}Y_{ij}}
+{\sum_{i,j}s_{ik}t_{jg}\mu_i\nu_{ij}e_{ij}},\qquad
+\widehat\alpha_{kg}=\frac{KG\,\beta_{kg}}{\sum_{k',g'}\beta_{k'g'}},
+$$
+
+$$
+\widehat\mu_i=\frac{\sum_jY_{ij}}
+{\sum_{j,k,g}s_{ik}t_{jg}\alpha_{kg}\nu_{ij}e_{ij}}.
+$$
+
+Pour un paramètre de dispersion commun, on résout
+
+$$
+nm\{1+\log a-\psi(a)\}
++\sum_{i,j}\{\mathbb E_q(\log U_{ij})-e_{ij}\}=0.
+$$
+
+Dans le cas hétérogène, chaque bloc donne une équation pondérée par $s_{ik}t_{jg}$. La fonction $x\mapsto\log x-\psi(x)$ est strictement décroissante sur les réels positifs, car $\psi'(x)>1/x$. Une racine positive, si elle existe, est unique. L’intervalle de recherche doit néanmoins la contenir.
+
+```{r log-digamma}
+x_try <- c(0.1, 0.5, 1, 2, 5, 10)
+round(log(x_try) - digamma(x_try), 4)
+```
+
+# Reproduction à nombres de groupes fixés
+
+## Ajustement du modèle de l’article
+
+Nous fixons ici $K=5$ et $G=3$, avec une dispersion propre à chaque bloc. La recherche indépendante du nombre de groupes intervient ensuite. Chaque OTU et chaque feuille sont affectées au groupe dont la probabilité variationnelle est la plus élevée.
+
+```{r cobiclust-fit}
+# Fixer K et G aux valeurs de l’article avant la sélection sur grille.
+packageVersion("cobiclust")
+
+fit_oak <- cobiclust(Y_oak, K = 5, G = 3, nu_j = nu_oak, akg = TRUE)
+
+names(fit_oak$parameters)
+names(fit_oak$info)
+fit_oak$info$nbiter
+```
+
+La série `lbtt` retrace le score calculé par le logiciel. Nous la présentons comme un diagnostic numérique, car le calcul de `lb` dans le logiciel diffère de l’expression complète de la borne variationnelle.
+
+```{r cobiclust-lb, fig.width = 5, fig.height = 3.5}
+plot(fit_oak$info$lbtt, type = "b", pch = 20,
+     xlab = "Itération", ylab = "Score du logiciel (lb)")
+```
+
+```{r cobiclust-params}
+round(fit_oak$parameters$pi, 3)
+round(fit_oak$parameters$rho, 3)
+round(fit_oak$parameters$alpha, 3)
+round(fit_oak$parameters$a, 2)
+table(fit_oak$classification$rowclass)
+table(fit_oak$classification$colclass)
+```
+
+## Comparaison avec la section 3.3
+
+Trois résultats publiés servent de points de comparaison. Les estimations de $a_{kg}$ vont de 0,22 à 2,14. Le groupe de l’agent pathogène contient également 29 OTU bactériennes et cinq autres OTU fongiques. Les symptômes d’oïdium sont les plus marqués dans le groupe W3.
+
+```{r cobiclust-vs-paper}
+# Le décompte des champignons inclut l’agent pathogène.
+range(fit_oak$parameters$a)
+
+row_group <- fit_oak$classification$rowclass
+k_ea <- row_group[rownames(Y_oak) == "E_alphitoides"]
+k_ea
+table(kingdom[row_group == k_ea])
+
+tapply(oaks$pmInfection, fit_oak$classification$colclass, median)
+```
+
+Les résultats de référence concordent sur ces trois points. Le tableau compte six OTU fongiques en incluant *E. alphitoides*. La concordance de ces résumés ne suffit pas à vérifier l’affectation individuelle de chaque feuille.
+
+## Vérification de certaines mises à jour
+
+Nous recalculons les proportions, le paramètre de forme de la loi variationnelle de $U_{ij}$ et les interactions normalisées à partir des sorties de l’ajustement.
+
+```{r check-formulas}
+# Vérifier séparément les proportions, le paramètre de forme et les interactions.
+s_ik     <- fit_oak$info$s_ik
+t_jg     <- fit_oak$info$t_jg
+alpha_kg <- fit_oak$parameters$alpha
+a_kg     <- fit_oak$parameters$a
+mu_i     <- fit_oak$parameters$mu_i
+EU       <- fit_oak$info$exp_utilde
+
+all.equal(fit_oak$parameters$pi,  colMeans(s_ik))
+all.equal(fit_oak$parameters$rho, colMeans(t_jg))
+
+a_cell <- s_ik %*% a_kg %*% t(t_jg)
+all.equal(unname(fit_oak$info$a_tilde), unname(a_cell + Y_oak))
+
+num  <- t(s_ik) %*% Y_oak %*% t_jg
+den  <- t(s_ik) %*% (mu_i * nu_oak * EU) %*% t_jg
+beta <- num / den
+alpha_check <- 5 * 3 * beta / sum(beta)
+all.equal(unname(alpha_check), unname(alpha_kg))
+mean(alpha_kg)
+```
+
+Ces contrôles sont partiels. Dans la [version 0.1.2 de la fonction d’ajustement](https://github.com/cran/cobiclust/blob/0.1.2/R/cobiclust.R#L283-L289), la branche qui traite une matrice de profondeurs ne fait pas intervenir explicitement $e_{ij}$ dans le dénominateur de la mise à jour de $\mu_i$. Les contrôles précédents ne valident donc pas l’ensemble de l’étape M.
+
+## Sensibilité à l’initialisation et à la mise à jour des lignes
+
+Nous reconstituons les partitions initiales par la méthode PAM (*Partitioning Around Medoids*), appliquée à $\sqrt{Y+0{,}5}$ puis à sa transposée. Les tableaux de contingence permettent de comparer les partitions, y compris si leurs étiquettes ont été permutées.
+
+```{r s-values}
+sort(unique(round(as.vector(s_ik), 6)))
+```
+
+```{r s-vs-init}
+# Reconstituer les partitions initiales par la méthode des k-médoïdes.
+init_rows <- cluster::pam(sqrt(Y_oak + 0.5), k = 5, cluster.only = TRUE)
+init_cols <- cluster::pam(t(sqrt(Y_oak + 0.5)), k = 3, cluster.only = TRUE)
+
+table(final = fit_oak$classification$rowclass, init = init_rows)
+table(final = fit_oak$classification$colclass, init = init_cols)
+```
+
+Dans le calcul de référence, la partition finale des 114 OTU coïncide avec la partition initiale. La partition des feuilles change entre l’initialisation et la fin de l’ajustement. Une comparaison des deux états ne renseigne pas sur toutes les itérations intermédiaires.
+
+```{r s-source}
+code <- deparse(cobiclust, width.cutoff = 500L)
+grep("t_jg <- apply(t_jg_tmp2", code, value = TRUE, fixed = TRUE)
+grep("s_ik_tmp <- apply(", code, value = TRUE, fixed = TRUE)
+grep("rm(s_ik_tmp1", code, value = TRUE, fixed = TRUE)
+```
+
+Dans la [branche usuelle de mise à jour des lignes](https://github.com/cran/cobiclust/blob/0.1.2/R/cobiclust.R#L175-L191), les probabilités calculées sont placées dans `s_ik_tmp`. La condition de traitement des valeurs indéfinies porte sur `s_ik`. Dans cette branche, la variable temporaire est supprimée sans que son contenu soit réaffecté à `s_ik`. Cette observation concerne la version inspectée. Elle ne permet pas de reconstituer le code exact utilisé en 2021.
+
+```{r check-row-update}
+target <- "s_ik_tmp <- apply("
+can_patch <- sum(grepl(target, code, fixed = TRUE)) == 1L &&
+  as.character(packageVersion("cobiclust")) == "0.1.2"
+if (!can_patch) {
+  print("Code différent de la version 0.1.2 attendue. La variante est désactivée.")
+}
+```
+
+Nous testons une variante qui réaffecte les probabilités calculées à `s_ik`. Le changement s’applique uniquement à une copie de la fonction en mémoire. Si la version ou le motif attendu ne correspond pas, le document conserve les calculs de la version installée et ignore cette variante.
+
+```{r oak-row-variant, eval=can_patch}
+# Ne modifier que la copie locale de la fonction.
+code_modified <- sub(target, "s_ik_tmp <- s_ik <- apply(", code, fixed = TRUE)
+stopifnot(!identical(code, code_modified))
+cobiclust_modified <- eval(parse(text = code_modified))
+environment(cobiclust_modified) <- asNamespace("cobiclust")
+
+fit_modified <- cobiclust_modified(Y_oak, K = 5, G = 3, nu_j = nu_oak, akg = TRUE)
+
+c(origine = fit_oak$info$lb, variante = fit_modified$info$lb)
+table(origine = fit_oak$classification$rowclass,
+      variante = fit_modified$classification$rowclass)
+range(fit_modified$parameters$a)
+
+k_ea2 <- fit_modified$classification$rowclass[rownames(Y_oak) == "E_alphitoides"]
+table(kingdom[fit_modified$classification$rowclass == k_ea2])
+```
+
+À nombres de groupes fixés, le score `lb` de référence passe d’environ −39 416 à −39 237. En conservant la numérotation initiale, 25 OTU changent d’étiquette. Le groupe du pathogène contient alors 19 OTU bactériennes et quatre autres OTU fongiques. Ce changement montre la sensibilité de la composition des groupes à l’implémentation. À lui seul, il ne démontre pas la supériorité biologique de la variante.
+
+# Interprétation des groupes
+
+## Structure des blocs
+
+Nous ordonnons les lignes et les colonnes selon leurs groupes. La couleur mesure l’écart à la référence de Poisson sans blocs,
+
+$$
+\log_2\left(\frac{Y_{ij}+1}{\widehat E_{ij}+1}\right).
+$$
+
+Les cases rouges correspondent à un excès de lectures et les bleues à un déficit. L’ajout de 1 permet de représenter les comptages nuls. Les deux cartes utilisent la même échelle.
+
+```{r block-heatmap-function}
+plot_blocks <- function(fit, title) {
+  ratio <- log2((Y_oak + 1) / (E_pois + 1))
+  df <- data.frame(
+    otu        = rep(rownames(Y_oak), times = ncol(Y_oak)),
+    leaf       = rep(colnames(Y_oak), each  = nrow(Y_oak)),
+    value      = as.vector(ratio),
+    otu_group  = rep(fit$classification$rowclass, times = ncol(Y_oak)),
+    leaf_group = rep(fit$classification$colclass, each  = nrow(Y_oak))
+  )
+  ggplot(df, aes(x = leaf, y = otu, fill = value)) +
+    geom_raster() +
+    facet_grid(otu_group ~ leaf_group, scales = "free", space = "free") +
+    scale_fill_gradient2(low = "steelblue", mid = "white", high = "firebrick",
+                         limits = c(-5, 5), oob = scales::squish) +
+    labs(title = title, x = "Feuilles classées par groupe g",
+         y = "OTU classées par groupe k", fill = "Rapport (log2)") +
+    theme_minimal() +
+    theme(axis.text = element_blank(), panel.grid = element_blank())
+}
+```
+
+```{r block-heatmap-original, fig.width = 7, fig.height = 6}
+plot_blocks(fit_oak, "Feuilles de chêne · Version originale")
+```
+
+```{r block-heatmap-fixed, fig.width = 7, fig.height = 6, eval=can_patch}
+plot_blocks(fit_modified, "Feuilles de chêne · Mise à jour des lignes modifiée")
+```
+
+## Interactions dans le groupe W3
+
+Nous comparons les feuilles de W3 à celles de W1 et de W2 au sein de chaque groupe d’OTU. Le contraste $\log(\widehat\alpha_{k3}/\widehat\alpha_{kg})$ est positif lorsque l’interaction estimée est plus forte dans W3.
+
+```{r log-ratio, fig.width = 6, fig.height = 3.5}
+alpha_hat <- fit_oak$parameters$alpha
+df_lr <- data.frame(
+  otu_group = factor(rep(1:5, times = 2)),
+  compare   = rep(c("W3 / W1", "W3 / W2"), each = 5),
+  log_ratio = c(log(alpha_hat[, 3] / alpha_hat[, 1]),
+                log(alpha_hat[, 3] / alpha_hat[, 2]))
+)
+ggplot(df_lr, aes(x = otu_group, y = log_ratio, fill = compare)) +
+  geom_col(position = "dodge") +
+  geom_hline(yintercept = 0) +
+  labs(x = "Groupe d’OTU k", y = "Logarithme du rapport", fill = "Comparaison") +
+  theme_bw()
+```
+
+Dans l’ajustement de référence, le groupe du pathogène présente les deux contrastes positifs les plus élevés, environ 0,84 et 1,21. Ces valeurs décrivent une association au niveau du groupe.
+
+## Intensité des symptômes et arbre d’origine
+
+La surface atteinte est exprimée en pourcentage. Pour les boîtes à moustaches, nous ajoutons un point de pourcentage avant le passage à l’échelle logarithmique. Le tableau conserve l’échelle d’origine.
+
+```{r infection-boxplot, fig.width = 5, fig.height = 3.5}
+df_inf <- data.frame(leaf_group = factor(fit_oak$classification$colclass),
+                     infection  = oaks$pmInfection)
+ggplot(df_inf, aes(x = leaf_group, y = infection + 1)) +
+  geom_boxplot() +
+  scale_y_log10() +
+  labs(x = "Groupe de feuilles", y = "Surface atteinte (%) + 1, échelle log") +
+  theme_bw()
+```
+
+```{r leaf-tree}
+# Le dénominateur est le nombre de feuilles du groupe considéré.
+leaf_group <- fit_oak$classification$colclass
+stopifnot(length(leaf_group) == nrow(oaks), !anyNA(oaks$tree),
+          !anyNA(oaks$pmInfection), "susceptible" %in% as.character(oaks$tree))
+table(arbre = arbre_fr, groupe = leaf_group)
+if (can_patch) print(table(arbre = arbre_fr, variante = fit_modified$classification$colclass))
+
+leaf_summary <- function(idx, label) {
+  n <- sum(idx)
+  n_sus <- sum(oaks$tree[idx] == "susceptible")
+  data.frame(group = label, leaves = n,
+             median_infection_pct = median(oaks$pmInfection[idx]),
+             from_susceptible_tree = n_sus,
+             susceptible_tree_pct = 100 * n_sus / n)
+}
+by_group <- do.call(rbind, lapply(1:3, function(j) {
+  leaf_summary(leaf_group == j, paste0("W", j))
+}))
+knitr::kable(rbind(by_group, leaf_summary(leaf_group != 3, "W1 + W2")),
+             digits = 2, format.args = list(decimal.mark = ","),
+             col.names = c("Groupe", "Feuilles", "Surface médiane atteinte (%)",
+                           "Feuilles de l’arbre sensible", "Part du groupe (%)"))
+```
+
+Les médianes de surface atteinte observées dans le calcul de référence sont de 0 % pour W1, 1 % pour W2 et 7 % pour W3. Parmi les 35 feuilles de W3, 28 proviennent du chêne sensible, soit **80 %**. Dans W1 et W2 réunis, cette proportion est de **11 sur 81, soit 13,6 %**.
+
+Ces deux proportions décrivent l’origine des feuilles. La surface atteinte mesure l’intensité des symptômes. Comme chaque niveau de résistance est représenté par un seul arbre, l’effet propre de l’arbre et celui de sa résistance sont confondus.
+
+# Sélection du nombre de groupes
+
+## Critères et pénalités
+
+Pour comparer les modèles, les auteurs remplacent la log-vraisemblance observée par une borne variationnelle. Le critère vICL pénalise en outre l’incertitude de la classification. Avec les notations de la section 2.4,
+
+$$
+\mathrm{vBIC}=\mathcal J-\mathrm{pen},\qquad
+\mathrm{vICL}=\mathcal J-\mathcal H(q_Z)-\mathcal H(q_W)-\mathrm{pen}.
+$$
+
+Les deux entropies valent $-\sum_{i,k}s_{ik}\log s_{ik}$ et $-\sum_{j,g}t_{jg}\log t_{jg}$. Pour la comparaison numérique, nous conservons les quantités `lb` et `ent_ZW` renvoyées par le logiciel. Nous isolons ainsi l’effet de la pénalité à ajustement donné.
+
+```{r sel-one}
+selection_criteria(fit_oak)
+```
+
+En l’absence de répétitions, avec $n$ OTU et $m$ feuilles, la pénalité étudiée vaut
+
+$$
+\mathrm{pen}(K,G)=\frac{K-1}{2}\log n+\frac{G-1}{2}\log m+
+\begin{cases}
+\frac{KG}{2}\log(nm) & \text{si la dispersion est commune},\\
+KG\log(nm) & \text{si la dispersion varie par bloc}.
+\end{cases}
+$$
+
+```{r pen-by-hand}
+n_otu  <- nrow(Y_oak)
+m_leaf <- ncol(Y_oak)
+K <- 5
+G <- 3
+pen_paper <- (K - 1) / 2 * log(n_otu) + (G - 1) / 2 * log(m_leaf) +
+             K * G * log(n_otu * m_leaf)
+pen_paper
+```
+
+Pour $K=5$ et $G=3$ avec dispersion par bloc, la formule de l’article donne 156,57. Dans [la fonction de pénalisation de la version 0.1.2](https://github.com/cran/cobiclust/blob/0.1.2/R/utility_functions.R#L220-L235), la taille de l’échantillon en colonnes est calculée par `length(nu_j)`.
+
+```{r pen-source}
+if (exists("penalty", envir = asNamespace("cobiclust"), inherits = FALSE)) {
+  print(get("penalty", envir = asNamespace("cobiclust")))
+}
+length(fit_oak$parameters$nu_j)
+```
+
+Lorsque les profondeurs sont fournies sous forme matricielle, la longueur vaut $114\times116=13\,224$ pour 116 feuilles. En remplaçant $m$ par cette longueur, nous obtenons 232,35. L’écart augmente avec la complexité du modèle et peut donc modifier le classement.
+
+```{r pen-wrong-m}
+# Reproduire le calcul de la version 0.1.2 avec une matrice de profondeurs.
+m_wrong <- length(fit_oak$parameters$nu_j)
+(K - 1) / 2 * log(n_otu) + (G - 1) / 2 * log(m_wrong) +
+  K * G * log(n_otu * m_wrong)
+```
+
+## Exploration de la grille
+
+Nous faisons varier $K$ de 1 à 10 et $G$ de 2 à 5. Nous comparons le modèle à dispersion commune (`a-LBM`) et celui à dispersion propre à chaque bloc (`akg-LBM`). Cela représente 80 ajustements par version, soit 160 lorsque la variante est activée.
+
+Le fichier local `oaks_grid_v2.rds` conserve les résultats. Avant de le réutiliser, le programme vérifie les données, les profondeurs, les paramètres de la grille, le code des fonctions comparées et les versions enregistrées. Les erreurs sont consignées et seules les valeurs finies entrent dans le classement.
+
+```{r grid-fit}
+# Les deux modèles de dispersion donnent 80 configurations par version.
+settings <- expand.grid(K = 1:10, G = 2:5, akg = c(FALSE, TRUE))
+nrow(settings)
+
+grid_file <- "oaks_grid_v2.rds"
+key <- list(Y = Y_oak, nu = nu_oak, settings = settings, source = code,
+            variant = if (can_patch) code_modified else NULL,
+            version = R.version.string,
+            packages = vapply(packages, function(p) as.character(packageVersion(p)),
+                              character(1)))
+cached <- if (file.exists(grid_file)) tryCatch(readRDS(grid_file),
+                  error = function(e) NULL) else NULL
+
+fit_score <- function(fun, k, g, by_block) {
+  tryCatch({
+    ans <- fun(Y_oak, K = k, G = g, nu_j = nu_oak, akg = by_block)
+    lb <- ans$info$lb
+    ent <- ans$info$ent_ZW
+    stopifnot(length(lb) == 1L, length(ent) == 1L, is.finite(lb), is.finite(ent))
+    list(lb = lb, ent = ent, error = NA_character_)
+  }, error = function(e) list(lb = NA_real_, ent = NA_real_,
+                              error = conditionMessage(e)))
+}
+if (is.list(cached) && identical(cached$key, key) &&
+    is.data.frame(cached$results) && nrow(cached$results) == nrow(settings)) {
+  grid_oak <- cached$results
+} else {
+  rows <- lapply(seq_len(nrow(settings)), function(r) {
+    z <- settings[r, ]
+    raw <- fit_score(cobiclust, z$K, z$G, z$akg)
+    mod <- if (can_patch) fit_score(cobiclust_modified, z$K, z$G, z$akg) else
+      list(lb = NA_real_, ent = NA_real_, error = NA_character_)
+    data.frame(z, lb_orig = raw$lb, ent_orig = raw$ent,
+               lb_modified = mod$lb, ent_modified = mod$ent,
+               error_orig = raw$error, error_modified = mod$error)
+  })
+  grid_oak <- do.call(rbind, rows)
+  saveRDS(list(key = key, results = grid_oak), grid_file)
+}
+print(c(ajustements_valides_origine = sum(is.finite(grid_oak$lb_orig)),
+        ajustements_valides_variante = if (can_patch) sum(is.finite(grid_oak$lb_modified)) else NA_integer_))
+failures <- subset(grid_oak, !is.na(error_orig) | !is.na(error_modified),
+                   select = c(K, G, akg, error_orig, error_modified))
+if (nrow(failures)) {
+  names(failures) <- c("K", "G", "Dispersion par bloc", "Erreur (originale)", "Erreur (variante)")
+  print(failures)
+}
+```
+
+Dans les calculs de référence, deux ajustements de la version originale avec dispersion par bloc ont échoué lors de la recherche d’une racine, pour $(K,G)=(6,5)$ et $(8,5)$. Le classement de cette version porte donc sur 78 ajustements réussis.
+
+```{r grid-pen}
+# Croiser la mise à jour des lignes et le calcul de la pénalité.
+pen_lbm <- function(K, G, akg, n, m) {
+  last <- ifelse(akg, K * G * log(n * m), K * G / 2 * log(n * m))
+  (K - 1) / 2 * log(n) + (G - 1) / 2 * log(m) + last
+}
+
+grid_oak$model <- ifelse(grid_oak$akg, "akg-LBM", "a-LBM")
+pen_paper <- pen_lbm(grid_oak$K, grid_oak$G, grid_oak$akg, n_otu, m_leaf)
+pen_pkg   <- pen_lbm(grid_oak$K, grid_oak$G, grid_oak$akg, n_otu, n_otu * m_leaf)
+
+grid_oak$vICL_orig_pkg    <- grid_oak$lb_orig  - grid_oak$ent_orig  - pen_pkg
+grid_oak$vICL_orig_paper  <- grid_oak$lb_orig  - grid_oak$ent_orig  - pen_paper
+grid_oak$vICL_modified_pkg   <- grid_oak$lb_modified - grid_oak$ent_modified - pen_pkg
+grid_oak$vICL_modified_paper <- grid_oak$lb_modified - grid_oak$ent_modified - pen_paper
+```
+
+## Comparaison des modèles
+
+Sur le graphique, la couleur indique le nombre de groupes de feuilles et le type de trait distingue les deux modèles de dispersion. Une interruption de courbe peut signaler un ajustement sans score valide.
+
+```{r vicl-plot-function}
+plot_vicl <- function(column, title) {
+  ggplot(grid_oak, aes(x = K, y = .data[[column]],
+                       colour = factor(G), linetype = model)) +
+    geom_line() +
+    geom_point(size = 1, na.rm = TRUE) +
+    scale_x_continuous(breaks = 1:10) +
+    labs(title = title, y = "vICL", colour = "G", linetype = NULL) +
+    theme_bw()
+}
+
+best_model <- function(column) {
+  valid <- which(is.finite(grid_oak[[column]]))
+  if (!length(valid)) stop(paste("Aucun score valide pour", column))
+  i <- valid[which.max(grid_oak[[column]][valid])]
+  grid_oak[i, c("K", "G", "model", column), drop = FALSE]
+}
+```
+
+```{r vicl-orig, fig.width = 7, fig.height = 4}
+plot_vicl("vICL_orig_pkg", "Version originale · Pénalité du logiciel")
+knitr::kable(best_model("vICL_orig_pkg"), row.names = FALSE,
+             col.names = c("K", "G", "Modèle", "vICL"), digits = 2)
+```
+
+Avec l’implémentation originale, le meilleur score disponible correspond au modèle à dispersion par bloc avec cinq groupes d’OTU et trois groupes de feuilles, comme dans la figure 5 de l’article.
+
+```{r vicl-best-all}
+score_cols <- c("vICL_orig_pkg", "vICL_orig_paper")
+if (can_patch) score_cols <- c(score_cols, "vICL_modified_pkg", "vICL_modified_paper")
+choices <- do.call(rbind, lapply(score_cols, function(nm) {
+  ans <- best_model(nm)
+  data.frame(score = nm, K = ans$K, G = ans$G, model = ans$model,
+             vICL = ans[[nm]], valid = sum(is.finite(grid_oak[[nm]])))
+}))
+rownames(choices) <- NULL
+choices$score <- c("Originale / logiciel", "Originale / article",
+                   "Modifiée / logiciel", "Modifiée / article")[seq_len(nrow(choices))]
+knitr::kable(choices, digits = 2, format.args = list(decimal.mark = ","),
+             col.names = c("Version / pénalité", "K", "G", "Modèle", "vICL", "Ajustements valides"))
+```
+
+Pour les ajustements de référence de la version originale, les deux pénalités conduisent à $(5,3)$. Lorsque la mise à jour des lignes est modifiée, la pénalité du logiciel conduit encore à $(5,3)$, tandis que celle de l’article conduit à $(9,4)$.
+
+## Stabilité du choix
+
+Nous examinons les six meilleurs scores de la variante avec la pénalité de l’article, puis la variation du score `lb` à $G=3$ fixé.
+
+```{r vicl-fixed-top, eval=can_patch}
+top_modified <- grid_oak[order(-grid_oak$vICL_modified_paper),
+                      c("K", "G", "model", "vICL_modified_paper", "lb_modified")]
+knitr::kable(head(top_modified, 6), row.names = FALSE, digits = 2,
+             col.names = c("K", "G", "Modèle", "vICL", "Score lb"))
+```
+
+```{r vicl-fixed, fig.width = 7, fig.height = 4, eval=can_patch}
+plot_vicl("vICL_modified_paper", "Mise à jour modifiée · Pénalité de l’article")
+```
+
+```{r lb-not-monotone, eval=can_patch}
+grid_oak[grid_oak$model == "akg-LBM" & grid_oak$G == 3 & grid_oak$K %in% 3:5,
+         c("K", "G", "lb_modified")]
+```
+
+La variation du score avec $K$ peut dépendre de l’initialisation, du critère d’arrêt et de la procédure numérique. Une seule initialisation PAM par configuration ne permet pas de conclure à l’optimalité globale. Une extension consisterait à répéter les ajustements avec des partitions initiales différentes et à comparer la stabilité des groupes après permutation des étiquettes.
+
+# Conclusion
+
+La reproduction sur les feuilles de chêne retrouve les principaux résultats publiés pour la version étudiée du logiciel. Le modèle sélectionné comporte cinq groupes d’OTU et trois groupes de feuilles. Le groupe de feuilles dont la surface médiane atteinte est la plus élevée rassemble une forte proportion de feuilles du chêne sensible.
+
+Deux limites encadrent cette interprétation. D’une part, les 116 feuilles proviennent de trois arbres seulement. D’autre part, le choix du modèle dépend conjointement de la mise à jour des groupes de lignes et de la pénalisation. Ces observations justifient de distinguer la reproduction des résultats numériques de la validation de la procédure d’estimation.
+
+## Référence et ressources
+
+- Aubert, J., Schbath, S. et Robin, S. (2021). [Model-based biclustering for overdispersed count data with application in microbial ecology](https://doi.org/10.1111/2041-210X.13582). *Methods in Ecology and Evolution*, **12**, 1050–1061.
+- [Jeu de données `oaks` du paquet PLNmodels](https://github.com/cran/PLNmodels/tree/master/data).
+- [Code du paquet cobiclust, version 0.1.2](https://github.com/cran/cobiclust/tree/0.1.2/R).
+
+## Informations de session
+
+```{r session}
+sessionInfo()
+```
+
